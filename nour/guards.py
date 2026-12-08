@@ -1,6 +1,41 @@
 """PII detection and redaction for pharmacist notes. You write this file."""
 from __future__ import annotations
 
+from datetime import date
+import re
+
+_DIGIT_MAP = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+_VALID_GOV_CODES = frozenset(
+    {f"{i:02d}" for i in range(1, 5)}
+    | {f"{i:02d}" for i in range(11, 20)}
+    | {f"{i:02d}" for i in range(21, 30)}
+    | {f"{i:02d}" for i in range(31, 36)}
+    | {"88"}
+)
+
+_NATIONAL_ID_RE = re.compile(r"(?<![0-9])([23][0-9]{13})(?![0-9])")
+_PHONE_RE = re.compile(
+    r"(?<![0-9+])"
+    r"(?:\+2[ -]?|0[ -]?0[ -]?2[ -]?|2[ -]?)?"
+    r"0[ -]?1[ -]?[0125](?:[ -]?[0-9]){8}"
+    r"(?![0-9])"
+)
+
+
+def _is_valid_national_id(digits: str) -> bool:
+    if digits[7:9] not in _VALID_GOV_CODES:
+        return False
+    century = 1900 if digits[0] == "2" else 2000
+    year = century + int(digits[1:3])
+    month = int(digits[3:5])
+    day = int(digits[5:7])
+    try:
+        date(year, month, day)
+    except ValueError:
+        return False
+    return True
+
 
 def find_pii(text: str) -> list[dict]:
     """Find Egyptian national IDs and mobile phone numbers in `text`.
@@ -21,7 +56,26 @@ def find_pii(text: str) -> list[dict]:
 
     A national ID match wins over an overlapping phone match.
     """
-    raise NotImplementedError
+    if not text:
+        return []
+
+    norm = text.translate(_DIGIT_MAP)
+
+    nid_matches: list[dict] = []
+    for m in _NATIONAL_ID_RE.finditer(norm):
+        if _is_valid_national_id(m.group(1)):
+            nid_matches.append({"type": "NATIONAL_ID", "start": m.start(), "end": m.end()})
+
+    phone_matches: list[dict] = []
+    for m in _PHONE_RE.finditer(norm):
+        p_start, p_end = m.start(), m.end()
+        if any(p_start < n["end"] and n["start"] < p_end for n in nid_matches):
+            continue
+        phone_matches.append({"type": "PHONE", "start": p_start, "end": p_end})
+
+    results = nid_matches + phone_matches
+    results.sort(key=lambda item: item["start"])
+    return results
 
 
 def redact(text: str) -> tuple[str, list[dict]]:
@@ -29,4 +83,15 @@ def redact(text: str) -> tuple[str, list[dict]]:
 
     Returns `(new_text, find_pii(text))`. Text without PII comes back unchanged.
     """
-    raise NotImplementedError
+    findings = find_pii(text)
+    if not findings:
+        return text, []
+
+    parts: list[str] = []
+    last = 0
+    for item in findings:
+        parts.append(text[last:item["start"]])
+        parts.append(f"[{item['type']}]")
+        last = item["end"]
+    parts.append(text[last:])
+    return "".join(parts), findings
